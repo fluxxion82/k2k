@@ -55,6 +55,7 @@ actual object NetInterface {
                 if (address is Inet4Address) candidates.add(address)
             }
         }
-        return selectLocalAddress(candidates) ?: InetAddress.getLocalHost().hostAddress
+        return selectLocalAddress(candidates, defaultRouteSourceAddress())
+            ?: InetAddress.getLocalHost().hostAddress
     }
 }

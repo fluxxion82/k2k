@@ -73,4 +73,59 @@ class LocalAddressSelectionTest {
     fun noCandidatesYieldsNull() {
         assertNull(selectLocalAddress(emptyList()))
     }
+
+    /**
+     * "Site-local" is far wider than "on my LAN". Docker's bridge, VirtualBox host-only networks and
+     * most VPN tunnels all sit inside 10/8, 172.16/12 or 192.168/16, so preferring site-local alone
+     * leaves first-enumerated-wins among exactly the interfaces that are not the LAN. The
+     * default-route source address breaks the tie.
+     *
+     * Scenario table contributed by the moviePicker and passman sessions, who have the machines that
+     * reproduce each one. In every case the LAN address is enumerated second.
+     */
+    @Test
+    fun theDefaultRouteBreaksTiesAmongSiteLocalCandidates() {
+        val cases = listOf(
+            Triple("docker0", "172.17.0.1", "192.168.4.22"),
+            Triple("vboxnet0", "192.168.56.1", "192.168.4.22"),
+            Triple("utun VPN", "10.8.0.6", "192.168.4.22"),
+        )
+        for ((label, decoy, lan) in cases) {
+            assertEquals(
+                lan,
+                selectLocalAddress(listOf(v4(decoy), v4(lan)), routeHint = lan),
+                "$label ($decoy) enumerates first but the default route is on $lan",
+            )
+        }
+    }
+
+    /** Without a hint the tie is unbroken, which is the documented limitation rather than a bug. */
+    @Test
+    fun withoutARouteHintTheFirstSiteLocalStillWins() {
+        assertEquals(
+            "172.17.0.1",
+            selectLocalAddress(listOf(v4("172.17.0.1"), v4("192.168.4.22"))),
+        )
+    }
+
+    /**
+     * The hint must only ever promote a site-local candidate, never introduce one. A machine whose
+     * default route leaves via a public address still has a LAN address a peer can reach.
+     */
+    @Test
+    fun aNonSiteLocalRouteHintDoesNotBeatALanAddress() {
+        assertEquals(
+            "192.168.4.22",
+            selectLocalAddress(listOf(v4("192.168.4.22"), v4("203.0.113.7")), routeHint = "203.0.113.7"),
+        )
+    }
+
+    /** A hint naming an address the host does not have must not be returned. */
+    @Test
+    fun anUnmatchedRouteHintIsIgnored() {
+        assertEquals(
+            "192.168.4.22",
+            selectLocalAddress(listOf(v4("192.168.4.22")), routeHint = "10.99.99.99"),
+        )
+    }
 }
