@@ -22,12 +22,42 @@ Two transports live here, and they do not share a wire protocol.
 | --- | --- | --- |
 | `com.k2k.test.{server,client,tls}` | JVM only | The current transport: multipart upload, download, sync-pull, and a bounded pairing-bundle exchange, over mutual TLS with SPKI pinning and per-operation authorization. This is what Passman uses. |
 | `com.k2k.{client,server}` | common | An older plaintext HTTP upload/download path, plus `PlatformServer`. Used by moviePicker. No TLS, no caps, no authorizer. |
-| `com.k2k.NetInterface` | common | Local/broadcast address lookup. The one symbol both consumers share. |
+| `com.k2k.NetInterface` | common | Local/broadcast address lookup. The one symbol both consumers share. `getLocalAddressCandidates()` is the ranked list with interface labels; `getLocalAddress()` is its head. See [Which address to show a peer](#which-address-to-show-a-peer). |
 | `com.k2k.NetworkScanner`, `PlatformSocket` | Android + native | Subnet sweep for peer finding. The JVM actual is `TODO()` — do not call it from JVM. |
 
 The `com.k2k.test.*` naming is historical and misleading: that is production code in `src/jvmMain`,
 not a test source set. Renaming it to `com.k2k.transport.*` is worthwhile but has to be coordinated
 with Passman, whose production code imports those packages.
+
+## Which address to show a peer
+
+`NetInterface.getLocalAddress()` is one guess, and when it is wrong the failure is silent: a
+plausible address on screen, the user types it into another device, and sync never happens. That is
+exactly how the CLAT bug surfaced (a Pixel 8 advertising `192.0.0.4` instead of `192.168.4.30`), and
+a desktop running Docker (`docker0` at `172.17.0.1`) or a VPN fails the same way.
+
+Prefer `NetInterface.getLocalAddressCandidates()`. It returns every usable IPv4 address, best guess
+first, each as a `LocalAddressCandidate(address, interfaceName, siteLocal, onDefaultRoute)`, so a
+pairing screen can show `192.168.4.22 (en0)` and offer the alternatives when the guess is wrong.
+
+Ranking, with the reasoning and the pinned scenarios in `jvmSources/.../LocalAddressSelection.kt`:
+
+1. The RFC 1918 address on the default route. "Site-local" also covers Docker bridges, VirtualBox
+   host-only networks and most VPN tunnels, so among those the OS's own source-address choice for an
+   off-link destination breaks the tie. Found by `connect()` on a UDP socket to TEST-NET-1
+   (`192.0.2.1`, RFC 5737) — nothing is sent, no permission is needed, and the target is guaranteed
+   never to be a real host.
+2. The other RFC 1918 addresses, enumeration order. This is what rejects the CLAT address.
+3. Everything else, so a host with only a public address stays reachable.
+
+Loopback and link-local are never listed. The route hint is a tiebreaker, never the primary rule: a
+public route source is flagged `onDefaultRoute` but does not outrank a LAN address.
+
+**Known limitation:** with a full-tunnel VPN up, the tunnel *is* the default route and ranks first.
+The library cannot know which interface reaches a peer it has not met; it puts the LAN address
+second and flags the tunnel as the routed one, so an application that offers the choice can say why.
+
+On iOS/native the list is the single hardcoded `en0` address, unranked — see Known issues.
 
 ## Consumers
 
@@ -109,6 +139,10 @@ is ever wanted again, resurrect from git history rather than re-deriving the bug
   reads the `ifaddrs` pointer before `getifaddrs()` populates it, so the walk never runs, and
   `freeifaddrs` then frees null while the real list leaks. `getLocalAddress()` in the same file is
   correct — copy its shape.
+- **iOS/native `getLocalAddress()` hardcodes `en0`** and returns `""` when it has no IPv4 — right on
+  a handset by luck, wrong on a Mac on Ethernet. `getLocalAddressCandidates()` there is that one
+  address, unranked. The JVM enumeration-plus-ranking is the model to port; it lands with passman's
+  iOS port.
 - **No Android target.** `androidTarget()` is absent pending an AGP bump, so `src/androidMain` is
   carried but not compiled and has drifted. This blocks moviePicker, which calls
   `NetworkScanner(androidContext())` — only the Android actual takes a `Context`.

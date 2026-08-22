@@ -87,4 +87,33 @@ actual object NetInterface {
             ""
         }
     }
+
+    /**
+     * Only the `en0` address [getLocalAddress] already finds, labelled as such. No ranking and no
+     * route hint yet: the native actual still hardcodes `en0`, which is right on an iOS handset by
+     * luck and wrong on a Mac on Ethernet. Replacing it with the same enumeration-plus-ranking the
+     * JVM actuals use is deferred to passman's iOS port; this keeps the two entry points consistent
+     * with each other until then.
+     */
+    actual fun getLocalAddressCandidates(): List<LocalAddressCandidate> {
+        val address = getLocalAddress()
+        if (address.isEmpty()) return emptyList()
+        return listOf(
+            LocalAddressCandidate(
+                address = address,
+                interfaceName = "en0",
+                siteLocal = isSiteLocal(address),
+                onDefaultRoute = false,
+            )
+        )
+    }
+
+    /** RFC 1918: 10/8, 172.16/12, 192.168/16 — the same ranges `Inet4Address.isSiteLocalAddress` reports. */
+    private fun isSiteLocal(dottedQuad: String): Boolean {
+        val octets = dottedQuad.split('.').map { it.toIntOrNull() ?: return false }
+        if (octets.size != 4) return false
+        return octets[0] == 10 ||
+            (octets[0] == 172 && octets[1] in 16..31) ||
+            (octets[0] == 192 && octets[1] == 168)
+    }
 }

@@ -3,61 +3,98 @@ package com.k2k
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 
 /**
- * Chooses which of a host's IPv4 addresses to hand a peer as "reach me here".
+ * Ranks a host's IPv4 addresses by how likely a LAN peer is to reach each one. The head is what
+ * [NetInterface.getLocalAddress] hands out; the whole list is [NetInterface.getLocalAddressCandidates].
  *
- * A pure function so the choice can be tested against fixed address sets. The behaviour depends
+ * A pure function so the ranking can be tested against fixed address sets. The behaviour depends
  * entirely on what a machine happens to enumerate, which makes it exactly the kind of logic that is
  * correct on every developer's laptop and wrong on a user's device — and wrong *silently*, because
  * an unroutable address produces no error anywhere. It shows on screen, the user types it into
- * another device, and sync simply does not happen.
+ * another device, and sync simply does not happen. That is also why the full ranking is exposed
+ * rather than only the winner: an application that can show the alternatives gives the user a way
+ * out of a wrong guess; one that cannot leaves them with nothing to act on.
  *
- * Two rules, in order.
+ * Three tiers, enumeration order within each.
  *
- * **Prefer site-local**, which rejects the 464XLAT CLAT address (192.0.0.0/29, RFC 7335) a handset
- * carries on its cellular interface. Observed on a Pixel 8 where enumeration placed that ahead of
- * `wlan0`, so this returned `192.0.0.4` while the reachable address was `192.168.4.30`.
+ * **Site-local on the default route.** "Site-local" is not nearly as narrow as it sounds:
+ * `isSiteLocalAddress` is 10/8, 172.16/12 and 192.168/16, which also covers Docker's default bridge
+ * (172.17/16), VirtualBox host-only networks (192.168.56/24) and most VPN tunnels (10/8). Preferring
+ * site-local alone leaves first-enumerated-wins among exactly those, which is the same coin flip with
+ * different losers — and a developer machine running Docker is the common case, not an exotic one.
+ * [routeHint] comes from [defaultRouteSourceAddress] and promotes a site-local candidate to the top.
  *
- * **Then break ties with the default-route source address**, because "site-local" is not nearly as
- * narrow as it sounds: `isSiteLocalAddress` is 10/8, 172.16/12 and 192.168/16, which also covers
- * Docker's default bridge (172.17/16), VirtualBox host-only networks (192.168.56/24) and most VPN
- * tunnels (10/8). Preferring site-local alone leaves first-enumerated-wins among exactly those,
- * which is the same coin flip with different losers — and a developer machine running Docker is the
- * common case, not an exotic one.
+ * **Other site-local.** Rejects the 464XLAT CLAT address (192.0.0.0/29, RFC 7335) a handset carries
+ * on its cellular interface. Observed on a Pixel 8 where enumeration placed that ahead of `wlan0`,
+ * so this returned `192.0.0.4` while the reachable address was `192.168.4.30`.
  *
- * [routeHint] comes from [defaultRouteSourceAddress] and is used **only** to choose among site-local
- * candidates, never as the primary rule. That distinction matters: with a full-tunnel VPN the default
- * route *is* the VPN, so as a primary rule this would hand out the VPN address unconditionally, and a
- * non-site-local route source would beat a perfectly good LAN address.
+ * **Everything else.** A host with only a routable public address stays reachable.
  *
- * **Known limitation.** With a full-tunnel VPN up, the hint is the VPN's own address and this returns
- * it. There is no good answer available: the library cannot know which interface reaches a peer it
- * has not met yet. An application that can offer the user a choice should do so rather than rely on
- * this guess.
+ * The route hint is a tiebreaker, never the primary rule. With a full-tunnel VPN the default route
+ * *is* the VPN, so as a primary rule this would hand out the VPN address unconditionally, and a
+ * non-site-local route source would beat a perfectly good LAN address. Restricting it to promoting
+ * an already-site-local candidate avoids both; a non-site-local hint is still reported through
+ * [LocalAddressCandidate.onDefaultRoute], since that is a fact about routing, but it does not move.
+ *
+ * **Known limitation.** With a full-tunnel VPN up, the hint is the VPN's own address and it ranks
+ * first. There is no good answer available: the library cannot know which interface reaches a peer
+ * it has not met yet. What it can do is put the LAN address second and flag which one routing
+ * chose, so an application that offers the user a choice can explain it.
+ *
+ * Loopback and link-local are excluded outright; they are not alternatives either.
  *
  * Design converged on by the moviePicker and passman sessions, who between them have the machines
  * that reproduce each case.
+ *
+ * @param candidates `(interfaceName, address)` pairs in enumeration order.
  */
-internal fun selectLocalAddress(
-    candidates: Iterable<Inet4Address>,
-    routeHint: String? = null,
-): String? {
-    var firstSiteLocal: String? = null
-    var fallback: String? = null
+internal fun rankLocalAddresses(
+    candidates: Iterable<Pair<String, Inet4Address>>,
+    routeHint: String?,
+): List<LocalAddressCandidate> {
+    val onRoute = mutableListOf<LocalAddressCandidate>()
+    val siteLocal = mutableListOf<LocalAddressCandidate>()
+    val other = mutableListOf<LocalAddressCandidate>()
 
-    for (address in candidates) {
+    for ((interfaceName, address) in candidates) {
         if (address.isLoopbackAddress || address.isLinkLocalAddress) continue
         val host = address.hostAddress ?: continue
-        if (address.isSiteLocalAddress) {
+        val candidate = LocalAddressCandidate(
+            address = host,
+            interfaceName = interfaceName,
+            siteLocal = address.isSiteLocalAddress,
+            onDefaultRoute = host == routeHint,
+        )
+        when {
             // The route hint only ever promotes a site-local candidate; it never introduces one.
-            if (host == routeHint) return host
-            if (firstSiteLocal == null) firstSiteLocal = host
-        } else if (fallback == null) {
-            fallback = host
+            candidate.siteLocal && candidate.onDefaultRoute -> onRoute.add(candidate)
+            candidate.siteLocal -> siteLocal.add(candidate)
+            else -> other.add(candidate)
         }
     }
-    return firstSiteLocal ?: fallback
+    return onRoute + siteLocal + other
+}
+
+/**
+ * Every IPv4 address on an interface that is up and not loopback, labelled with the interface name,
+ * in enumeration order — the input [rankLocalAddresses] expects. Shared by the jvm and android
+ * actuals, which are otherwise byte-identical.
+ */
+internal fun enumerateLocalAddresses(): List<Pair<String, Inet4Address>> {
+    val candidates = mutableListOf<Pair<String, Inet4Address>>()
+    for (networkInterface in NetworkInterface.getNetworkInterfaces()) {
+        try {
+            if (networkInterface.isLoopback || !networkInterface.isUp) continue
+        } catch (ignored: Exception) {
+            continue
+        }
+        for (address in networkInterface.inetAddresses) {
+            if (address is Inet4Address) candidates.add(networkInterface.name to address)
+        }
+    }
+    return candidates
 }
 
 /**

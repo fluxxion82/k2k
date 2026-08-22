@@ -4,7 +4,9 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The address this picks is the one a peer is told to connect to, so getting it wrong does not
@@ -19,6 +21,20 @@ class LocalAddressSelectionTest {
     private fun v4(literal: String): Inet4Address =
         InetAddress.getByName(literal) as Inet4Address
 
+    /** One enumerated address, as the platform actual would hand it to the ranking. */
+    private fun on(interfaceName: String, literal: String): Pair<String, Inet4Address> =
+        interfaceName to v4(literal)
+
+    /** The single answer `getLocalAddress()` hands out: the head of the ranking. */
+    private fun select(
+        candidates: List<Pair<String, Inet4Address>>,
+        routeHint: String? = null,
+    ): String? = rankLocalAddresses(candidates, routeHint).firstOrNull()?.address
+
+    private fun addresses(ranked: List<LocalAddressCandidate>) = ranked.map { it.address }
+
+    // ---- which single address wins -------------------------------------------------------------
+
     /**
      * The exact address set from the Pixel 8 that surfaced this, in the order it enumerated them.
      * The CLAT address comes first, which is the whole problem.
@@ -26,17 +42,17 @@ class LocalAddressSelectionTest {
     @Test
     fun handsetOnMobileData_prefersTheLanAddressOverTheClatAddress() {
         val enumerated = listOf(
-            v4("192.0.0.4"),    // v4-rmnet17, 464XLAT CLAT — enumerated first, routes nowhere on the LAN
-            v4("127.0.0.1"),    // lo
-            v4("192.168.4.30"), // wlan0 — the address a peer can actually reach
+            on("v4-rmnet17", "192.0.0.4"), // 464XLAT CLAT — enumerated first, routes nowhere on the LAN
+            on("lo", "127.0.0.1"),
+            on("wlan0", "192.168.4.30"),   // the address a peer can actually reach
         )
 
-        assertEquals("192.168.4.30", selectLocalAddress(enumerated))
+        assertEquals("192.168.4.30", select(enumerated))
     }
 
     @Test
     fun loopbackAndLinkLocalAreNeverReturned() {
-        assertNull(selectLocalAddress(listOf(v4("127.0.0.1"), v4("169.254.10.1"))))
+        assertNull(select(listOf(on("lo", "127.0.0.1"), on("eth0", "169.254.10.1"))))
     }
 
     /** All three RFC 1918 ranges count as reachable-on-the-LAN. */
@@ -45,7 +61,7 @@ class LocalAddressSelectionTest {
         for (siteLocal in listOf("10.1.2.3", "172.16.5.6", "192.168.1.100")) {
             assertEquals(
                 siteLocal,
-                selectLocalAddress(listOf(v4("192.0.0.4"), v4(siteLocal))),
+                select(listOf(on("v4-rmnet17", "192.0.0.4"), on("wlan0", siteLocal))),
                 "$siteLocal is RFC 1918 and should win over the CLAT address",
             )
         }
@@ -57,7 +73,7 @@ class LocalAddressSelectionTest {
      */
     @Test
     fun aNonSiteLocalAddressIsUsedWhenNothingBetterExists() {
-        assertEquals("203.0.113.7", selectLocalAddress(listOf(v4("203.0.113.7"))))
+        assertEquals("203.0.113.7", select(listOf(on("eth0", "203.0.113.7"))))
     }
 
     /** First non-site-local wins the fallback, so the choice is at least deterministic. */
@@ -65,13 +81,13 @@ class LocalAddressSelectionTest {
     fun theFallbackIsTheFirstNonSiteLocalCandidate() {
         assertEquals(
             "192.0.0.4",
-            selectLocalAddress(listOf(v4("192.0.0.4"), v4("203.0.113.7"))),
+            select(listOf(on("v4-rmnet17", "192.0.0.4"), on("eth0", "203.0.113.7"))),
         )
     }
 
     @Test
     fun noCandidatesYieldsNull() {
-        assertNull(selectLocalAddress(emptyList()))
+        assertNull(select(emptyList()))
     }
 
     /**
@@ -88,13 +104,13 @@ class LocalAddressSelectionTest {
         val cases = listOf(
             Triple("docker0", "172.17.0.1", "192.168.4.22"),
             Triple("vboxnet0", "192.168.56.1", "192.168.4.22"),
-            Triple("utun VPN", "10.8.0.6", "192.168.4.22"),
+            Triple("utun4", "10.8.0.6", "192.168.4.22"),
         )
-        for ((label, decoy, lan) in cases) {
+        for ((decoyInterface, decoy, lan) in cases) {
             assertEquals(
                 lan,
-                selectLocalAddress(listOf(v4(decoy), v4(lan)), routeHint = lan),
-                "$label ($decoy) enumerates first but the default route is on $lan",
+                select(listOf(on(decoyInterface, decoy), on("en0", lan)), routeHint = lan),
+                "$decoyInterface ($decoy) enumerates first but the default route is on $lan",
             )
         }
     }
@@ -104,7 +120,7 @@ class LocalAddressSelectionTest {
     fun withoutARouteHintTheFirstSiteLocalStillWins() {
         assertEquals(
             "172.17.0.1",
-            selectLocalAddress(listOf(v4("172.17.0.1"), v4("192.168.4.22"))),
+            select(listOf(on("docker0", "172.17.0.1"), on("en0", "192.168.4.22"))),
         )
     }
 
@@ -116,7 +132,10 @@ class LocalAddressSelectionTest {
     fun aNonSiteLocalRouteHintDoesNotBeatALanAddress() {
         assertEquals(
             "192.168.4.22",
-            selectLocalAddress(listOf(v4("192.168.4.22"), v4("203.0.113.7")), routeHint = "203.0.113.7"),
+            select(
+                listOf(on("en0", "192.168.4.22"), on("eth1", "203.0.113.7")),
+                routeHint = "203.0.113.7",
+            ),
         )
     }
 
@@ -125,7 +144,92 @@ class LocalAddressSelectionTest {
     fun anUnmatchedRouteHintIsIgnored() {
         assertEquals(
             "192.168.4.22",
-            selectLocalAddress(listOf(v4("192.168.4.22")), routeHint = "10.99.99.99"),
+            select(listOf(on("en0", "192.168.4.22")), routeHint = "10.99.99.99"),
         )
+    }
+
+    // ---- the ranked list a pairing screen can show ------------------------------------------------
+
+    /**
+     * The winner alone is one guess with no recourse: when it is wrong the user sees a plausible
+     * address and sync silently never happens. The full ranking, labelled by interface, lets an
+     * application show "192.168.4.22 (en0)" and offer the rest when the guess is wrong.
+     */
+    @Test
+    fun everyUsableAddressIsOfferedInRankOrderWithItsInterface() {
+        val ranked = rankLocalAddresses(
+            listOf(
+                on("docker0", "172.17.0.1"),
+                on("lo", "127.0.0.1"),
+                on("en0", "192.168.4.22"),
+                on("en7", "203.0.113.7"),
+                on("vboxnet0", "192.168.56.1"),
+            ),
+            routeHint = "192.168.4.22",
+        )
+
+        assertEquals(
+            listOf(
+                LocalAddressCandidate("192.168.4.22", "en0", siteLocal = true, onDefaultRoute = true),
+                LocalAddressCandidate("172.17.0.1", "docker0", siteLocal = true, onDefaultRoute = false),
+                LocalAddressCandidate("192.168.56.1", "vboxnet0", siteLocal = true, onDefaultRoute = false),
+                LocalAddressCandidate("203.0.113.7", "en7", siteLocal = false, onDefaultRoute = false),
+            ),
+            ranked,
+        )
+    }
+
+    /** Loopback and link-local are not alternatives either; they stay out of the list entirely. */
+    @Test
+    fun theRankingNeverListsLoopbackOrLinkLocal() {
+        val ranked = rankLocalAddresses(
+            listOf(on("lo", "127.0.0.1"), on("en0", "169.254.10.1"), on("en0", "192.168.4.22")),
+            routeHint = null,
+        )
+        assertEquals(listOf("192.168.4.22"), addresses(ranked))
+    }
+
+    /**
+     * The full-tunnel VPN case, documented rather than solved: the default route *is* the tunnel,
+     * so the tunnel address ranks first. The library cannot know which interface reaches a peer it
+     * has not met, but it can make sure the LAN address is the very next thing offered — and flag
+     * which one the route hint chose, so a screen can say why.
+     */
+    @Test
+    fun aFullTunnelVpnRanksFirstButTheLanAddressIsStillOffered() {
+        val ranked = rankLocalAddresses(
+            listOf(on("utun4", "10.8.0.6"), on("en0", "192.168.4.22")),
+            routeHint = "10.8.0.6",
+        )
+
+        assertEquals(listOf("10.8.0.6", "192.168.4.22"), addresses(ranked))
+        assertTrue(ranked[0].onDefaultRoute)
+        assertFalse(ranked[1].onDefaultRoute)
+    }
+
+    /**
+     * A public default-route source is reported as such even though it does not outrank the LAN
+     * address; the flag records a fact about routing, the order records the recommendation.
+     */
+    @Test
+    fun theRouteFlagIsSetOnANonSiteLocalCandidateWithoutPromotingIt() {
+        val ranked = rankLocalAddresses(
+            listOf(on("en0", "192.168.4.22"), on("eth1", "203.0.113.7")),
+            routeHint = "203.0.113.7",
+        )
+
+        assertEquals(listOf("192.168.4.22", "203.0.113.7"), addresses(ranked))
+        assertFalse(ranked[0].onDefaultRoute)
+        assertTrue(ranked[1].onDefaultRoute)
+    }
+
+    /** Enumeration order is kept within a tier, so the list is stable across calls. */
+    @Test
+    fun enumerationOrderIsPreservedWithinATier() {
+        val ranked = rankLocalAddresses(
+            listOf(on("a", "10.0.0.1"), on("b", "10.0.0.2"), on("c", "10.0.0.3")),
+            routeHint = "10.0.0.2",
+        )
+        assertEquals(listOf("10.0.0.2", "10.0.0.1", "10.0.0.3"), addresses(ranked))
     }
 }
