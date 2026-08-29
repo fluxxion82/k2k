@@ -255,6 +255,21 @@ class LocalAddressSelectionTest {
         assertEquals(listOf(24, 16), ranked.map { it.prefixLength })
     }
 
+    /**
+     * The one assertion that touches the real `interfaceAddresses` → `inetAddresses` lookup rather
+     * than a synthetic list. It cannot assert a value — every machine differs — but a wiring mistake
+     * there produces a nonsense prefix, and this catches that on whatever host runs it.
+     */
+    @Test
+    fun enumeratedPrefixesAreInRangeOnThisHost() {
+        for (candidate in NetInterface.getLocalAddressCandidates()) {
+            assertTrue(
+                candidate.prefixLength in 0..32,
+                "${candidate.interfaceName} reported prefix ${candidate.prefixLength}",
+            )
+        }
+    }
+
     /** Ranking must not reorder on the new field, only carry it. */
     @Test
     fun prefixLengthDoesNotAffectRankOrder() {
