@@ -40,10 +40,16 @@ expect object NetInterface {
  *   address. Among site-local candidates this one is ranked first. A fact about routing rather than
  *   a recommendation: with a full-tunnel VPN up the tunnel carries the default route and ranks
  *   first, and this flag is how a screen can say so.
+ * @property prefixLength The interface's network prefix length, or **0 when it is not known** — the
+ *   native actual has no source for it. Zero is a sentinel a caller must treat as *do not narrow*,
+ *   never as a default to substitute for: guessing /24 on a /16 network declares an on-link peer
+ *   unreachable, which is a fast lie in place of a slow truth. Only meaningful against [address];
+ *   ranking ignores it entirely.
  */
 data class LocalAddressCandidate(
     val address: String,
     val interfaceName: String,
     val siteLocal: Boolean,
     val onDefaultRoute: Boolean,
+    val prefixLength: Int = 0,
 )

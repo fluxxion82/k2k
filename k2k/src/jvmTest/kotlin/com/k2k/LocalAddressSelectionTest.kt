@@ -21,13 +21,18 @@ class LocalAddressSelectionTest {
     private fun v4(literal: String): Inet4Address =
         InetAddress.getByName(literal) as Inet4Address
 
-    /** One enumerated address, as the platform actual would hand it to the ranking. */
-    private fun on(interfaceName: String, literal: String): Pair<String, Inet4Address> =
-        interfaceName to v4(literal)
+    /**
+     * One enumerated address, as the platform actual would hand it to the ranking.
+     *
+     * [prefixLength] defaults to 24 because almost every case here is a home LAN and the field is
+     * irrelevant to ranking; the two tests that care pass it explicitly.
+     */
+    private fun on(interfaceName: String, literal: String, prefixLength: Int = 24): EnumeratedAddress =
+        EnumeratedAddress(interfaceName, v4(literal), prefixLength)
 
     /** The single answer `getLocalAddress()` hands out: the head of the ranking. */
     private fun select(
-        candidates: List<Pair<String, Inet4Address>>,
+        candidates: List<EnumeratedAddress>,
         routeHint: String? = null,
     ): String? = rankLocalAddresses(candidates, routeHint).firstOrNull()?.address
 
@@ -170,10 +175,10 @@ class LocalAddressSelectionTest {
 
         assertEquals(
             listOf(
-                LocalAddressCandidate("192.168.4.22", "en0", siteLocal = true, onDefaultRoute = true),
-                LocalAddressCandidate("172.17.0.1", "docker0", siteLocal = true, onDefaultRoute = false),
-                LocalAddressCandidate("192.168.56.1", "vboxnet0", siteLocal = true, onDefaultRoute = false),
-                LocalAddressCandidate("203.0.113.7", "en7", siteLocal = false, onDefaultRoute = false),
+                LocalAddressCandidate("192.168.4.22", "en0", siteLocal = true, onDefaultRoute = true, prefixLength = 24),
+                LocalAddressCandidate("172.17.0.1", "docker0", siteLocal = true, onDefaultRoute = false, prefixLength = 24),
+                LocalAddressCandidate("192.168.56.1", "vboxnet0", siteLocal = true, onDefaultRoute = false, prefixLength = 24),
+                LocalAddressCandidate("203.0.113.7", "en7", siteLocal = false, onDefaultRoute = false, prefixLength = 24),
             ),
             ranked,
         )
@@ -231,5 +236,33 @@ class LocalAddressSelectionTest {
             routeHint = "10.0.0.2",
         )
         assertEquals(listOf("10.0.0.2", "10.0.0.1", "10.0.0.3"), addresses(ranked))
+    }
+
+    // ---- prefix length -------------------------------------------------------------------------
+
+    /**
+     * The prefix is carried through so a caller can answer "is that stored address on a network I am
+     * attached to?". Assuming /24 is not a safe substitute: on a /16 it declares an on-link peer
+     * unreachable, which is a fast lie in place of a slow truth.
+     */
+    @Test
+    fun eachCandidateCarriesItsInterfacePrefixLength() {
+        val ranked = rankLocalAddresses(
+            listOf(on("en0", "192.168.4.22", prefixLength = 24), on("en1", "10.4.1.9", prefixLength = 16)),
+            routeHint = null,
+        )
+
+        assertEquals(listOf(24, 16), ranked.map { it.prefixLength })
+    }
+
+    /** Ranking must not reorder on the new field, only carry it. */
+    @Test
+    fun prefixLengthDoesNotAffectRankOrder() {
+        val ranked = rankLocalAddresses(
+            listOf(on("a", "10.0.0.1", prefixLength = 8), on("b", "10.0.0.2", prefixLength = 30)),
+            routeHint = "10.0.0.2",
+        )
+
+        assertEquals(listOf("10.0.0.2", "10.0.0.1"), addresses(ranked))
     }
 }

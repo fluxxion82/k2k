@@ -104,6 +104,10 @@ actual object NetInterface {
                 interfaceName = "en0",
                 siteLocal = isSiteLocal(address),
                 onDefaultRoute = false,
+                // Left at the 0 sentinel deliberately: getLocalAddress() reports no netmask, and a
+                // guessed /24 on a /16 network would tell a caller an on-link peer is unreachable.
+                // Unknown has to stay unknown until this walks ifaddrs properly.
+                prefixLength = 0,
             )
         )
     }

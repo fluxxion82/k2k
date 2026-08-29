@@ -48,17 +48,17 @@ import java.net.NetworkInterface
  * Design converged on by the moviePicker and passman sessions, who between them have the machines
  * that reproduce each case.
  *
- * @param candidates `(interfaceName, address)` pairs in enumeration order.
+ * @param candidates enumerated addresses in enumeration order.
  */
 internal fun rankLocalAddresses(
-    candidates: Iterable<Pair<String, Inet4Address>>,
+    candidates: Iterable<EnumeratedAddress>,
     routeHint: String?,
 ): List<LocalAddressCandidate> {
     val onRoute = mutableListOf<LocalAddressCandidate>()
     val siteLocal = mutableListOf<LocalAddressCandidate>()
     val other = mutableListOf<LocalAddressCandidate>()
 
-    for ((interfaceName, address) in candidates) {
+    for ((interfaceName, address, prefixLength) in candidates) {
         if (address.isLoopbackAddress || address.isLinkLocalAddress) continue
         val host = address.hostAddress ?: continue
         val candidate = LocalAddressCandidate(
@@ -66,6 +66,7 @@ internal fun rankLocalAddresses(
             interfaceName = interfaceName,
             siteLocal = address.isSiteLocalAddress,
             onDefaultRoute = host == routeHint,
+            prefixLength = prefixLength,
         )
         when {
             // The route hint only ever promotes a site-local candidate; it never introduces one.
@@ -82,20 +83,43 @@ internal fun rankLocalAddresses(
  * in enumeration order — the input [rankLocalAddresses] expects. Shared by the jvm and android
  * actuals, which are otherwise byte-identical.
  */
-internal fun enumerateLocalAddresses(): List<Pair<String, Inet4Address>> {
-    val candidates = mutableListOf<Pair<String, Inet4Address>>()
+internal fun enumerateLocalAddresses(): List<EnumeratedAddress> {
+    val candidates = mutableListOf<EnumeratedAddress>()
     for (networkInterface in NetworkInterface.getNetworkInterfaces()) {
         try {
             if (networkInterface.isLoopback || !networkInterface.isUp) continue
         } catch (ignored: Exception) {
             continue
         }
+        // Still walking `inetAddresses`, with the prefix looked up alongside rather than switching
+        // the loop to `interfaceAddresses`. Ranking preserves enumeration order within a tier, and
+        // the two APIs promise nothing about matching each other's order - swapping would silently
+        // reshuffle ties, which is how this selection got its previous bugs.
+        val prefixes = runCatching {
+            networkInterface.interfaceAddresses
+                .mapNotNull { entry -> entry.address?.let { it to entry.networkPrefixLength.toInt() } }
+                .toMap()
+        }.getOrElse { emptyMap() }
         for (address in networkInterface.inetAddresses) {
-            if (address is Inet4Address) candidates.add(networkInterface.name to address)
+            if (address is Inet4Address) {
+                candidates.add(EnumeratedAddress(networkInterface.name, address, prefixes[address] ?: 0))
+            }
         }
     }
     return candidates
 }
+
+/**
+ * One address as the platform enumerated it, before ranking.
+ *
+ * [prefixLength] is 0 when the platform did not report one; see [LocalAddressCandidate.prefixLength]
+ * for why that stays a sentinel rather than becoming a guess.
+ */
+internal data class EnumeratedAddress(
+    val interfaceName: String,
+    val address: Inet4Address,
+    val prefixLength: Int,
+)
 
 /**
  * The source address the OS would use to reach an off-link destination, or null if it cannot be
