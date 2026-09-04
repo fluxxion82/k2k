@@ -17,14 +17,23 @@ import javax.net.ssl.TrustManager
  * @param keyStorePassword password for the keystore and the key entry (they are the same here).
  * @param keyAlias entry holding the identity key (the app uses `passmanMain`).
  * @param allowedClientPins SPKI pins (SHA-256 hex of DER SubjectPublicKeyInfo) of paired devices
- *        permitted to connect. Empty = trust nobody (fail closed).
+ *        permitted to connect, re-read on every full handshake — see [SpkiPinningTrustManager] for
+ *        what a supplier here may and may not do. Empty = trust nobody (fail closed).
  */
 class K2kServerTls(
     val keyStore: KeyStore,
     val keyStorePassword: CharArray,
     val keyAlias: String,
-    val allowedClientPins: Set<String>,
-)
+    val allowedClientPins: () -> Set<String>,
+) {
+    /** Frozen form: the pins are copied, so a later mutation of the caller's own set is not trusted. */
+    constructor(
+        keyStore: KeyStore,
+        keyStorePassword: CharArray,
+        keyAlias: String,
+        allowedClientPins: Set<String>,
+    ) : this(keyStore, keyStorePassword, keyAlias, frozenSupplier(allowedClientPins.toSet()))
+}
 
 /**
  * TLS material for the k2k client side. Presents this device's cert and trusts the server only

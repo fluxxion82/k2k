@@ -64,6 +64,33 @@ class SpkiPinningTest {
         assertFailsWith<CertificateException> { tm.checkServerTrusted(arrayOf(cert()), "RSA") }
     }
 
+    /**
+     * The supplier is read per check, so a pin added after construction is live and one dropped is
+     * revoked — the frozen set could do neither for a server that builds one SslContext and keeps it.
+     */
+    @Test
+    fun trustManager_readsTheSupplierOnEveryCheck() {
+        var trusted = emptySet<String>()
+        val tm = SpkiPinningTrustManager { trusted }
+        assertFailsWith<CertificateException> { tm.checkClientTrusted(arrayOf(cert()), "RSA") }
+
+        trusted = setOf(expectedPin.uppercase())
+        tm.checkClientTrusted(arrayOf(cert()), "RSA")
+
+        trusted = emptySet()
+        assertFailsWith<CertificateException> { tm.checkClientTrusted(arrayOf(cert()), "RSA") }
+    }
+
+    /** The Collection form copies: a caller mutating its own set afterwards cannot move the anchor. */
+    @Test
+    fun trustManager_copiesACollectionItIsHanded() {
+        val caller = mutableSetOf(expectedPin)
+        val tm = SpkiPinningTrustManager(caller)
+
+        caller.clear()
+        tm.checkClientTrusted(arrayOf(cert()), "RSA")
+    }
+
     @Test
     fun trustManager_rejectsEmptyChain() {
         val tm = SpkiPinningTrustManager(setOf(expectedPin))

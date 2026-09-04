@@ -135,6 +135,34 @@ class MutualTlsIntegrationTest {
     }
 
     /**
+     * The pin set has to be live against a running server: one SslContext serves its whole
+     * lifetime, so a frozen set locks out a device paired now and keeps one unpaired now.
+     */
+    @Test
+    fun serverPinSet_followsPairingAndUnpairingWhileTheServerRuns() = runBlocking<Unit> {
+        val trusted = AtomicReference(emptySet<String>())
+        server = startServer(
+            port = 0,
+            tempFilePath = tempDir,
+            getFileFromName = { "vault-bytes".toByteArray() },
+            onFileUploaded = { _, _, _ -> },
+            serverTls = K2kServerTls(alice, password, alias, allowedClientPins = trusted::get),
+        ).also { port = it.startOnEphemeralPort() }
+        val asBob = { K2kClientTls(bob, password, alias, serverPins = setOf(alicePin)) }
+
+        assertFails { downloadFile("anything", "127.0.0.1", port, tls = asBob()) }
+
+        trusted.set(setOf(bobPin))
+        assertContentEquals(
+            "vault-bytes".toByteArray(),
+            downloadFile("anything", "127.0.0.1", port, tls = asBob()),
+        )
+
+        trusted.set(emptySet())
+        assertFails { downloadFile("anything", "127.0.0.1", port, tls = asBob()) }
+    }
+
+    /**
      * The verified caller identity reaches the application handlers: an upload and a sync-pull from
      * Bob must hand the server-side handler Bob's SPKI pin — not null, and not any other device's
      * pin — so the receiver can resolve WHICH paired device sent the payload before processing it.

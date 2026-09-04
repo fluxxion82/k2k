@@ -28,18 +28,24 @@ object SpkiPinning {
 }
 
 /**
- * X509 trust manager that trusts a peer certificate chain only when the leaf's SPKI pin is in
- * [allowedPins]. Used on both ends of mTLS: the client pins the server, the server pins its
- * paired clients. An empty pin set trusts nothing (fail closed).
+ * X509 trust manager that trusts a peer certificate chain only when the leaf's SPKI pin is one
+ * [allowedPins] returns. Used on both ends of mTLS: the client pins the server, the server pins
+ * its paired clients. An empty result trusts nothing (fail closed).
+ *
+ * [allowedPins] is read on every check, on a JSSE I/O thread: it must be a cheap read of a cached
+ * snapshot, never a blocking or suspending one. A check runs per certificate validation, not per
+ * request — a resumed session skips it — so revocation binds at the next full handshake and must be
+ * paired with a per-request authorizer.
  *
  * Extends [X509ExtendedTrustManager] so the JSSE endpoint-identification/SNI paths also route
  * through pin checking rather than falling back to default (CA/hostname) verification.
  */
 class SpkiPinningTrustManager(
-    allowedPins: Collection<String>,
+    private val allowedPins: () -> Collection<String>,
 ) : X509ExtendedTrustManager() {
 
-    private val pins: Set<String> = allowedPins.map { it.lowercase() }.toSet()
+    /** For a connection whose trusted set genuinely cannot change under it: copied, not aliased. */
+    constructor(allowedPins: Collection<String>) : this(frozenSupplier(allowedPins.toList()))
 
     private fun check(chain: Array<out X509Certificate>?) {
         val leaf = chain?.firstOrNull()
@@ -47,7 +53,7 @@ class SpkiPinningTrustManager(
         // The leaf must still be structurally valid (not expired / not-yet-valid).
         leaf.checkValidity()
         val pin = SpkiPinning.pinOf(leaf)
-        if (pin !in pins) {
+        if (allowedPins().none { it.equals(pin, ignoreCase = true) }) {
             throw java.security.cert.CertificateException("certificate SPKI pin not trusted: $pin")
         }
     }
@@ -64,3 +70,6 @@ class SpkiPinningTrustManager(
 
 /** Convenience: expose as the plain [X509TrustManager] type where the SSL API wants it. */
 fun SpkiPinningTrustManager.asX509(): X509TrustManager = this
+
+/** A supplier over a snapshot taken now, so the caller's own collection cannot move trust later. */
+internal fun <T> frozenSupplier(snapshot: T): () -> T = { snapshot }
