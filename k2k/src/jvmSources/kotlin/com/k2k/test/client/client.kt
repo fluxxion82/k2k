@@ -10,6 +10,7 @@ import io.ktor.client.statement.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.http.*
 import io.ktor.utils.io.*
+import com.k2k.test.server.BUSY_BODY
 import com.k2k.test.server.MAX_PAIRING_PROOF_CHARS
 import com.k2k.test.server.PAIRING_PROOF_HEADER
 import com.k2k.test.tls.K2kClientTls
@@ -20,6 +21,18 @@ import java.io.ByteArrayOutputStream
 
 /** The pairing endpoint is intentionally smaller than the data-server request cap. */
 const val MAX_PAIRING_BUNDLE_BYTES = 16 * 1024
+
+/** The peer refused before touching anything: busy now, nothing written, safe to re-drive. */
+class PeerBusyException(message: String) : Exception(message)
+
+private suspend fun HttpResponse.asFailure(what: String): Throwable {
+    val body = bodyAsText()
+    return if (status == HttpStatusCode.TooManyRequests && body == BUSY_BODY) {
+        PeerBusyException("$what: peer busy, nothing written")
+    } else {
+        IllegalStateException("$what failed: $status $body")
+    }
+}
 
 private fun httpScheme(tls: K2kClientTls?): String = if (tls != null) "https" else "http"
 
@@ -74,9 +87,7 @@ suspend fun uploadFile(
             }
         }
         if (!response.status.isSuccess()) {
-            throw IllegalStateException(
-                "k2k.uploadFile $ipAddress:$port$path failed: ${response.status} ${response.bodyAsText()}",
-            )
+            throw response.asFailure("k2k.uploadFile $ipAddress:$port$path")
         }
     } catch (t: Throwable) {
         throw t
@@ -193,9 +204,7 @@ suspend fun requestSyncPull(
             response.status.isSuccess() && response.status.value != HttpStatusCode.NoContent.value ->
                 response.readBytes()
             response.status == HttpStatusCode.NoContent -> null
-            else -> throw IllegalStateException(
-                "k2k.requestSyncPull $url failed: ${response.status} ${response.bodyAsText()}",
-            )
+            else -> throw response.asFailure("k2k.requestSyncPull $url")
         }
     } catch (t: Throwable) {
         throw t

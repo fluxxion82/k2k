@@ -88,6 +88,15 @@ const val MAX_PAIRING_PROOF_CHARS = 128
  */
 const val PAIRING_TIMEOUT_SECONDS = 15
 
+/**
+ * Thrown by an upload or sync-pull handler that has NOT yet touched anything, to answer "busy, ask
+ * again" (429 + [BUSY_BODY]). Every other throw stays a terminal 500: a cut transfer must not retry.
+ */
+class HandlerBusyException(message: String) : Exception(message)
+
+/** Marks a 429 as [HandlerBusyException]; the pairing rate limiter answers 429 with other bodies. */
+internal const val BUSY_BODY = "k2k:busy"
+
 fun startServer(
     port: Int,
     tempFilePath: String,
@@ -211,6 +220,9 @@ fun startServer(
                     }
                     val result = try {
                         handler(clientPubkey, peerSpkiPin())
+                    } catch (_: HandlerBusyException) {
+                        call.respond(HttpStatusCode.TooManyRequests, BUSY_BODY)
+                        return@post
                     } catch (t: Throwable) {
                         // Log the detail locally; the response body stays generic so internal
                         // paths/crypto errors never leak to the network.
@@ -563,6 +575,8 @@ private suspend fun io.ktor.server.routing.RoutingContext.handleUpload(
         try {
             onFileUploaded(uploaded.readBytes(), uploadName ?: uploaded.name, peerSpkiPin())
             call.respondText("200")
+        } catch (_: HandlerBusyException) {
+            call.respond(HttpStatusCode.TooManyRequests, BUSY_BODY)
         } catch (t: Throwable) {
             call.respond(HttpStatusCode.InternalServerError, "upload processing failed")
         } finally {
